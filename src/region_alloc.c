@@ -9,7 +9,7 @@
 
 #define DEFAULT_CAPACITY    (1024ULL * 1024ULL)       /* 1 MiB */
 #define MIN_GROW_CHUNK      (64ULL * 1024ULL)         /* 64 KiB */
-#define MAX_GROW_CHUNK      (4ULL * 1024ULL * 1024ULL)/* 4 MiB */
+#define MAX_GROW_CHUNK      (16ULL * 1024ULL * 1024ULL)/* 4 MiB */
 #define PAGE_BYTES          4096ULL
 
 
@@ -223,11 +223,31 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
     * if we have these and chunks fills in that order, and we want to reuse it, we keep the regions 1->2->3->4 we erase 1 
     * then move on to 2, erase 2, fill 2, this pattern. 
     */
+    /* Scan ahead through all idle chunks after c for the first one that fits */
+    ra_chunk_t* prev = c;
     ra_chunk_t* next = c->next;
-    if (next == NULL || next->usable_size < size) {
+    while (next != NULL && next->usable_size < size) {
+        prev = next;
+        next = next->next;
+    }
+
+    if (next != NULL) {
+        if (prev != c) {
+            /* Move the fitting chunk up to sit right after c */
+            prev->next = next->next;
+            next->next = c->next;
+            c->next = next;
+        }
+    } else {
         size_t alloc_sz = (size_t)r->next_chunk_size;
         if (alloc_sz < size) {
             alloc_sz = size;
+        }
+        if (r->max_capacity != 0) {
+            uint64_t rem_budget = r->max_capacity - r->bytes_used - abandoned;
+            if (alloc_sz > rem_budget) {
+                alloc_sz = (size_t)rem_budget;
+            }
         }
         next = chunk_create(alloc_sz, r->prefault);
         if (next == NULL) {
