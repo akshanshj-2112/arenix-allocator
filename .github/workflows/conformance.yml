@@ -1,0 +1,60 @@
+# Arenix conformance tests on GitHub Actions
+#
+# One-time setup in your repository:
+#   1. Copy the drive's include/ and conformance/ folders into your repository,
+#      inside a folder named arenix/  (so you have arenix/include/ and arenix/conformance/).
+#   2. Copy this file to .github/workflows/conformance.yml in your repository.
+#   3. Commit and push.
+#
+# Every push then builds your allocator on GitHub's x86-64 Linux machines, the
+# same architecture as the final evaluation, and runs the conformance tests.
+# Results appear as a tick or cross next to each commit, and in full under the
+# "Actions" tab of your repository.
+#
+# Your CMakeLists.txt must be at the root of the repository (see API_SPEC.md, section 12).
+
+name: Arenix conformance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
+
+defaults:
+  run:
+    shell: bash             # bash with -e and -o pipefail
+
+jobs:
+  conformance:
+    name: conformance (x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang
+
+      - name: Run conformance tests
+        run: |
+          set -o pipefail
+          test -f arenix/conformance/run_conformance.sh || {
+            echo "::error::arenix/conformance/run_conformance.sh not found. Copy the drive's include/ and conformance/ folders into arenix/."
+            exit 2
+          }
+          bash arenix/conformance/run_conformance.sh . 2>&1 | tee conformance.log
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo "## Arenix conformance (x86-64)"
+            echo '```'
+            grep -E '^\[FAIL\]|^summary:|^RESULT:|BUILD FAILED|LINK FAILED|^note:' conformance.log 2>/dev/null \
+              || echo "No test output. See the 'Run conformance tests' step log."
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
