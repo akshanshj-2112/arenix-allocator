@@ -35,6 +35,7 @@ struct ra_region {
     uint64_t    peak_bytes_used;
     uint64_t    slow_path_count;
     uint64_t    chunk_count;
+    int prefault;
 };
 
 static size_t round_up_page(size_t n) {
@@ -44,15 +45,18 @@ static size_t round_up_page(size_t n) {
     return (n + (size_t)PAGE_BYTES - 1u) & ~((size_t)PAGE_BYTES - 1u);
 }
 
-static ra_chunk_t* chunk_create(size_t min_usable) {
+static ra_chunk_t* chunk_create(size_t min_usable, int populate) {
+
     if (min_usable > SIZE_MAX - (size_t)(2 * PAGE_BYTES)) {
         return NULL;
     }
     size_t usable = round_up_page(min_usable);
     size_t total = (size_t)PAGE_BYTES + usable;
-
-    void* mem = mmap(NULL, total, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    if (populate) {
+        flags |= MAP_POPULATE;   /* pages arrive now, not on first write */
+    }
+    void* mem = mmap(NULL, total, PROT_READ | PROT_WRITE, flags, -1, 0);
     if (mem == MAP_FAILED) {
         return NULL;
     }
@@ -78,7 +82,7 @@ uint32_t ra_api_version(void) {
 }
 
 uint32_t ra_capabilities(void) {
-    return 0u;
+    return RA_CAP_PREFAULT;
 }
 
 /* ---- Lifecycle --------------------------------------------------------- */
@@ -102,14 +106,14 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     if (cap > (uint64_t)SIZE_MAX - (2 * PAGE_BYTES)) {
         return NULL;
     }
-
+    int populate = (cfg != NULL) && ((cfg->flags & RA_CFG_PREFAULT) != 0);
     void* rmem = mmap(NULL, (size_t)PAGE_BYTES, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (rmem == MAP_FAILED) {
         return NULL;
     }
 
-    ra_chunk_t* head = chunk_create((size_t)cap);
+    ra_chunk_t* head = chunk_create((size_t)cap, populate);
     if (head == NULL) {
         munmap(rmem, (size_t)PAGE_BYTES);
         return NULL;
@@ -119,6 +123,7 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     memset(r, 0, sizeof(*r));
     r->head = head;
     r->current = head;
+    r->prefault = populate;
     r->capacity = cap;
     r->max_capacity = max_cap;
     r->next_chunk_size = (cap >= MIN_GROW_CHUNK) ? cap : MIN_GROW_CHUNK;
@@ -144,8 +149,25 @@ void ra_destroy(ra_region_t* r) {
     munmap(r, (size_t)PAGE_BYTES);
 }
 
+/* Make every page of [p, p+len) resident and writable, keeping its contents. */
+static void prefault_range(uint8_t* p, size_t len) {
+#ifdef MADV_POPULATE_WRITE
+    if (madvise(p, len, MADV_POPULATE_WRITE) == 0) {
+        return;                  /* kernel filled every page in one call */
+    }
+#endif
+    /* Fallback: write each page's first byte back to itself */
+    volatile uint8_t* v = p;
+    for (size_t i = 0; i < len; i += (size_t)PAGE_BYTES) {
+        v[i] = v[i];
+    }
+}
+
 void ra_warmup(ra_region_t* r) {
-    (void)r;
+    /* Pre-fault every chunk we hold, including ones kept from earlier growth */
+    for (ra_chunk_t* c = r->head; c != NULL; c = c->next) {
+        prefault_range(c->data, c->usable_size);
+    }
 }
 
 /* ---- Allocation -------------------------------------------------------- */
@@ -207,7 +229,7 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
         if (alloc_sz < size) {
             alloc_sz = size;
         }
-        next = chunk_create(alloc_sz);
+        next = chunk_create(alloc_sz, r->prefault);
         if (next == NULL) {
             return NULL;
         }
@@ -262,24 +284,16 @@ ra_marker_t ra_mark(ra_region_t* r) {
 }
 
 void ra_rewind(ra_region_t* r, ra_marker_t m) {
+    /* Keep later chunks linked; they are reused when we reach them again */
     ra_chunk_t* saved_chunk = (ra_chunk_t*)(uintptr_t)m.opaque[0];
-    size_t saved_offset = (size_t)m.opaque[1];
-
-    if (saved_chunk->next != NULL) {
-        recycle_chain(r, saved_chunk->next);
-        saved_chunk->next = NULL;
-    }
     r->current = saved_chunk;
-    r->current->offset = saved_offset;
+    r->current->offset = (size_t)m.opaque[1];
     r->bytes_requested = m.opaque[2];
     r->bytes_used = m.opaque[3];
 }
 
 void ra_reset(ra_region_t* r) {
-    if (r->head->next != NULL) {
-        recycle_chain(r, r->head->next);
-        r->head->next = NULL;
-    }
+    /* Constant time: just move the pen back to the start of chunk 1 */
     r->head->offset = 0;
     r->current = r->head;
     r->bytes_requested = 0;
