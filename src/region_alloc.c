@@ -16,7 +16,13 @@
 #define SIDE_MAX            (4ULL * 1024ULL * 1024ULL)  /* COMMIT 3: HOT/COLD first notepad <= 4 MiB  */
 #define MAX_REQUEST         ((uint64_t)1 << 46)         /* 64 TiB: anything bigger is impossible */
 #define HUGE_PAGE           (2ULL << 20)                /* 2 MiB giant sheet size */
-
+/* COMMIT 4 (Groups): small objects (<= 256 B, align <= 64) with the same group
+ * number share a 1 KiB strip ("run") of paper so they sit side by side in cache.
+ */
+#define GROUP_RUN           1024u           /* 1 KiB strip = 16 cache lines */
+#define GROUP_MAX_OBJ       (GROUP_RUN / 4) /* objects > 256 B skip runs    */
+#define GROUP_MAX_ALIGN     CACHE_LINE      /* runs are 64-byte aligned     */
+#define GROUP_SLOTS         512u            /* max open strips tracked      */
 /* COMMIT 3: Three independent pens (streams) inside one region:
  *   S_MAIN (0) = normal allocations (ra_alloc, RA_HINT_NONE, unknown hints)
  *   S_HOT  (1) = data read constantly (RA_HINT_HOT)
@@ -95,7 +101,16 @@ typedef struct {
     uint64_t    next_chunk_size;
     uint64_t    pad_[2];        /* pad stream to exactly 64 bytes */
 } stream_t;
-
+/* COMMIT 4: One slot in our 512-slot group index table. Tracks one open
+ * 1 KiB strip of paper belonging to `(group, stream)` at revision `gen`.
+ */
+typedef struct {
+    uint64_t gen;                 /* valid ONLY when equal to r->gen */
+    uint32_t group;
+    uint32_t stream;
+    uint8_t* cur;                 /* pen inside this 1 KiB strip     */
+    uint8_t* end;                 /* end of this 1 KiB strip         */
+} grun_t;
 struct ra_region {
     /* Front cover of our master clipboard (used on every single ra_alloc):
      * Before, the clipboard didn't know where our pen was — it only knew
@@ -120,6 +135,7 @@ struct ra_region {
      */
     ra_chunk_t* home;           /* COMMIT 3: notepad #1, which also holds this clipboard */
     uint64_t    max_capacity;
+    uint64_t    gen;              /* COMMIT 4: bumped on rewind/reset to void old runs in O(1) */
     /* Before, `max_capacity == 0` meant "no budget limit", which forced us to
      * write `if (r->max_capacity != 0)` on every allocation.
      * Now, if there is no limit, we store `UINT64_MAX` (~18 quintillion bytes).
@@ -134,6 +150,8 @@ struct ra_region {
     uint32_t    flags;
     uint8_t     hint_map[3];    /* COMMIT 3: 3-slot table mapping NONE/HOT/COLD -> stream index */
     uint8_t     side_used;      /* COMMIT 3: 1 if HOT or COLD was touched since last reset */
+    uint8_t     groups_on;        /* COMMIT 4: 1 when unbounded, 0 when max_capacity is set    */
+    grun_t      runs[GROUP_SLOTS];/* COMMIT 4: 512-slot lookup table of open 1 KiB group runs  */
 };
 
 #define CHUNK_HDR ((size_t)sizeof(ra_chunk_t))
@@ -358,7 +376,7 @@ uint32_t ra_api_version(void) {
 }
 
 uint32_t ra_capabilities(void) {
-    return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES | RA_CAP_HINTS;
+    return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES | RA_CAP_HINTS | RA_CAP_GROUPS;
 }
 
 /* ---- Lifecycle --------------------------------------------------------- */
@@ -426,6 +444,8 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     r->hint_map[RA_HINT_NONE] = S_MAIN;
     r->hint_map[RA_HINT_HOT]  = bounded ? S_MAIN : S_HOT;
     r->hint_map[RA_HINT_COLD] = bounded ? S_MAIN : S_COLD;
+    r->gen = 1;                  /* COMMIT 4: start at revision 1 (0 in memset table = invalid) */
+    r->groups_on = !bounded;     /* COMMIT 4: turn groups off when max_capacity is set          */
 
     uint64_t side = bounded ? 0 : clamp_u64(cap / 8, SIDE_MIN, SIDE_MAX);
     int ok = stream_init(r, &r->s[S_MAIN], cap, home) &&
@@ -618,6 +638,47 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
     return stream_alloc(r, &r->s[S_MAIN], size, align);
 }
 
+/* COMMIT 4: Place a small grouped object inside a 1 KiB strip ("run") carved
+ * from stream `si`. Objects with the same group number pack back-to-back inside
+ * their strip, even when unrelated allocations happen in between.
+ */
+static void* group_alloc(ra_region_t* r, uint32_t si, uint32_t group, size_t size, size_t align) {
+    stream_t* s = &r->s[si];
+    /* Quick hash mapping (group, stream) to one of our 512 table slots (0..511) */
+    uint32_t h = (group * 2654435761u + si * 40503u) >> 23;
+    grun_t* g = &r->runs[h];
+
+    /* If this slot already holds an active strip for our exact (group, stream)
+     * at the current revision `r->gen`, try to bump-allocate straight inside it!
+     */
+    if (g->gen == r->gen && g->group == group && g->stream == si) {
+        uintptr_t mask = align - 1u;
+        uintptr_t p = ((uintptr_t)g->cur + mask) & ~mask;
+        if (p <= (uintptr_t)g->end && size <= (uintptr_t)g->end - p) {
+            g->cur = (uint8_t*)(p + size);
+            s->req += size;
+            return (void*)p;
+        }
+    }
+
+    /* Otherwise, carve a fresh 1 KiB strip (64-byte aligned) from stream `s`.
+     * Subtract GROUP_RUN from `s->req` because the empty strip itself is NOT
+     * a user request — only the `size` we hand back counts toward bytes_requested.
+     */
+    uint8_t* run = stream_alloc(r, s, GROUP_RUN, CACHE_LINE);
+    if (run == NULL) {
+        return stream_alloc(r, s, size, align);
+    }
+    s->req -= GROUP_RUN;
+    g->gen = r->gen;
+    g->group = group;
+    g->stream = si;
+    g->cur = run + size;   /* run is 64-byte aligned and align <= 64, so 0 pad */
+    g->end = run + GROUP_RUN;
+    s->req += size;
+    return run;
+}
+
 void* ra_alloc_ex(ra_region_t* r, const ra_request_t* req) {
     if (req == NULL) {
         return NULL;
@@ -631,7 +692,20 @@ void* ra_alloc_ex(ra_region_t* r, const ra_request_t* req) {
     if (si != S_MAIN) {
         r->side_used = 1;
     }
-    return stream_alloc(r, &r->s[si], (size_t)req->size, (size_t)req->align);
+    size_t size = (size_t)req->size;
+    size_t align = (size_t)req->align;
+
+    /* COMMIT 4: If a group number is given and the object is small enough
+     * (<= 256 B, valid alignment <= 64), route it through group_alloc().
+     * Invalid alignments fall through to stream_alloc(), which returns NULL.
+     */
+    if (req->group != 0 && r->groups_on && size != 0 && size <= GROUP_MAX_OBJ) {
+        size_t a = align ? align : 1;
+        if (a <= GROUP_MAX_ALIGN && (a & (a - 1u)) == 0) {
+            return group_alloc(r, si, req->group, size, a);
+        }
+    }
+    return stream_alloc(r, &r->s[si], size, align);
 }
 
 void ra_free(ra_region_t* r, void* p, size_t size) {
@@ -706,7 +780,9 @@ void ra_rewind(ra_region_t* r, ra_marker_t m) {
         stream_reset(r, &r->s[S_HOT]);
         stream_reset(r, &r->s[S_COLD]);
         r->side_used = 0;
+       
     }
+     r->gen += 1;   /* COMMIT 4: void all open group runs in O(1) — they may lie in freed paper */
 }
 
 void ra_reset(ra_region_t* r) {
@@ -719,6 +795,7 @@ void ra_reset(ra_region_t* r) {
         stream_reset(r, &r->s[i]);
     }
     r->side_used = 0;
+    r->gen += 1;   /* COMMIT 4: void all open group runs in O(1) — they may lie in freed paper */
 }
 
 void ra_epoch_advance(ra_region_t* r) {
