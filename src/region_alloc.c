@@ -12,29 +12,52 @@
 #define DEFAULT_CAPACITY    (1024ULL * 1024ULL)         /* 1 MiB */
 #define MIN_GROW_CHUNK      (64ULL * 1024ULL)           /* 64 KiB */
 #define MAX_GROW_CHUNK      (16ULL * 1024ULL * 1024ULL) /* 16 MiB */
+#define SIDE_MIN            (64ULL * 1024ULL)           /* COMMIT 3: HOT/COLD first notepad >= 64 KiB */
+#define SIDE_MAX            (4ULL * 1024ULL * 1024ULL)  /* COMMIT 3: HOT/COLD first notepad <= 4 MiB  */
 #define MAX_REQUEST         ((uint64_t)1 << 46)         /* 64 TiB: anything bigger is impossible */
-#define HUGE_PAGE           (2ULL << 20)   /* 2 MiB giant sheet size */
+#define HUGE_PAGE           (2ULL << 20)                /* 2 MiB giant sheet size */
+
+/* COMMIT 3: Three independent pens (streams) inside one region:
+ *   S_MAIN (0) = normal allocations (ra_alloc, RA_HINT_NONE, unknown hints)
+ *   S_HOT  (1) = data read constantly (RA_HINT_HOT)
+ *   S_COLD (2) = data rarely touched (RA_HINT_COLD)
+ */
+enum { S_MAIN = 0, S_HOT = 1, S_COLD = 2, NSTREAMS = 3 };
+
 /* Compiler hints:
  * - LIKELY / UNLIKELY tell the compiler which branch happens 99.99% of the time
  *   so it keeps the hot path straight and fast.
  * - COLD (noinline, cold) keeps the rare slow path out of ra_alloc() so the
  *   front-desk fast path stays tiny with no extra setup/cleanup overhead.
+ * - COMMIT 3 — INLINE (always_inline) tells the compiler to paste stream_alloc()
+ *   directly into both ra_alloc() and ra_alloc_ex() so sharing the fast path
+ *   costs zero extra function-call overhead.
  */
 #if defined(__GNUC__)
 #  define LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define COLD        __attribute__((noinline, cold))
+#  define INLINE      static inline __attribute__((always_inline))
 #else
 #  define LIKELY(x)   (x)
 #  define UNLIKELY(x) (x)
 #  define COLD
+#  define INLINE      static inline
 #endif
+
 #ifndef MADV_POPULATE_WRITE
 #  define MADV_POPULATE_WRITE 23
 #endif
 #ifndef MADV_HUGEPAGE
 #  define MADV_HUGEPAGE 14
 #endif
+
+/* COMMIT 3: Trick for an "empty" stream (a pen that has no notepad yet).
+ * We set cur = 1 and end = 0. Then the normal fast-path check "p <= end"
+ * automatically says FALSE and sends the call to the slow path, without
+ * adding an extra "is this stream empty?" `if` to the fast path!
+ */
+#define EMPTY_CUR ((uint8_t*)(uintptr_t)1)
 
 typedef struct ra_chunk {
     struct ra_chunk* next;
@@ -57,6 +80,22 @@ typedef struct ra_chunk {
     uint64_t         pad_[3];   /* pad header to exactly 64 bytes */
 } ra_chunk_t;
 
+/* COMMIT 3: One `stream_t` bundles a single pen (`cur`), its red stop-line (`end`),
+ * its `req` (`bytes_requested`), and its own stack of notepads (`current`, `head`,
+ * `next_chunk_size`) into one neat 64-byte (1 cache line) package.
+ * Stage 1 had just one pen sitting directly in `ra_region`; now `ra_region` holds
+ * three of these packages side by side: MAIN, HOT, and COLD.
+ */
+typedef struct {
+    uint8_t*    cur;
+    uint8_t*    end;
+    uint64_t    req;
+    ra_chunk_t* current;
+    ra_chunk_t* head;
+    uint64_t    next_chunk_size;
+    uint64_t    pad_[2];        /* pad stream to exactly 64 bytes */
+} stream_t;
+
 struct ra_region {
     /* Front cover of our master clipboard (used on every single ra_alloc):
      * Before, the clipboard didn't know where our pen was — it only knew
@@ -67,36 +106,42 @@ struct ra_region {
      * right on the front cover of the clipboard. One quick glance, zero
      * flipping pages. `bytes_requested` sits right next to them since we still
      * add `size` to it on every call.
+     *
+     * COMMIT 3: `s[S_MAIN]` sits right here at byte 0 of `struct ra_region`,
+     * so `ra_alloc()` still finds MAIN's `cur`, `end`, and `req` at the exact
+     * same offsets (0, 8, 16) as Stage 1 — zero slowdown for normal allocations!
+     * `s[S_HOT]` and `s[S_COLD]` sit right next to it for hinted allocations.
      */
-    uint8_t*    cur;
-    uint8_t*    end;
-    uint64_t    bytes_requested;
-    ra_chunk_t* current;
+    stream_t    s[NSTREAMS];
 
     /* Back of the clipboard (rarely touched — only when switching notepads,
      * rewinding, or checking stats). `bytes_used` is gone because we compute
      * it on the spot from `used_before` instead.
      */
-    ra_chunk_t* head;
+    ra_chunk_t* home;           /* COMMIT 3: notepad #1, which also holds this clipboard */
     uint64_t    max_capacity;
     /* Before, `max_capacity == 0` meant "no budget limit", which forced us to
      * write `if (r->max_capacity != 0)` on every allocation.
      * Now, if there is no limit, we store `UINT64_MAX` (~18 quintillion bytes).
      * That way "no limit" is just a gigantic budget — no extra `if` needed.
      */
-    uint64_t    next_chunk_size;
+    uint64_t    capacity;       /* COMMIT 3: initial usable size of MAIN's first notepad */
     uint64_t    peak_bytes_used;
     uint64_t    slow_path_count;
     uint64_t    chunk_count;
     uint64_t    bytes_reserved;
     uint32_t    page;
     uint32_t    flags;
+    uint8_t     hint_map[3];    /* COMMIT 3: 3-slot table mapping NONE/HOT/COLD -> stream index */
+    uint8_t     side_used;      /* COMMIT 3: 1 if HOT or COLD was touched since last reset */
 };
 
 #define CHUNK_HDR ((size_t)sizeof(ra_chunk_t))
 #define HEAD_HDR  (((sizeof(ra_chunk_t) + sizeof(struct ra_region)) + CACHE_LINE - 1u) & ~(size_t)(CACHE_LINE - 1u))
 
 _Static_assert(sizeof(ra_chunk_t) == CACHE_LINE, "chunk header should be one cache line");
+_Static_assert(sizeof(stream_t) == CACHE_LINE, "stream should be one cache line");
+_Static_assert(offsetof(struct ra_region, s) == 0, "MAIN stream must be first");
 
 static size_t round_up_page(size_t n, size_t page) {
     if (n == 0) {
@@ -111,12 +156,30 @@ static inline uint64_t min_u64(uint64_t a, uint64_t b) {
     return a < b ? a : b;
 }
 
-static inline uint64_t bytes_used_now(const ra_region_t* r) {
-    return r->current->used_before + (uint64_t)(r->cur - r->current->data);
+static inline uint64_t max_u64(uint64_t a, uint64_t b) {
+    return a > b ? a : b;
+}
+
+static inline uint64_t clamp_u64(uint64_t v, uint64_t lo, uint64_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline uint64_t stream_used(const stream_t* s) {
+    return s->current ? s->current->used_before + (uint64_t)(s->cur - s->current->data) : 0;
 }
 /* Figures out `bytes_used` on the spot instead of counting it millions of times:
  * (bytes already used in earlier notepads) + (bytes written on this notepad).
+ * COMMIT 3: Now takes a `stream_t*` so we can ask any of the 3 pens (MAIN, HOT,
+ * or COLD) how much paper it has used, returning 0 if that pen has no notepad yet.
  */
+
+static inline uint64_t active_used(const ra_region_t* r) {
+    return stream_used(&r->s[S_MAIN]) + stream_used(&r->s[S_HOT]) + stream_used(&r->s[S_COLD]);
+}
+
+static inline uint64_t active_req(const ra_region_t* r) {
+    return r->s[S_MAIN].req + r->s[S_HOT].req + r->s[S_COLD].req;
+}
 
 static inline uint8_t* fast_end(const ra_region_t* r, const ra_chunk_t* c) {
     uint64_t room   = (uint64_t)(c->limit - c->data);
@@ -130,10 +193,12 @@ static inline uint8_t* fast_end(const ra_region_t* r, const ra_chunk_t* c) {
  * Now `ra_alloc` only has to ask ONE question: "does this fit before `end`?"
  * If there's no spending cap, `budget` is ~18 quintillion, so `room` always
  * wins and `end` just sits at the bottom edge of the notepad (`c->limit`).
+ * COMMIT 3: When a spending cap (`max_capacity`) is set, `hint_map` routes
+ * everything to MAIN, so this single stop-line still enforces the whole budget!
  */
 
 static inline void update_peak(ra_region_t* r) {
-    uint64_t used = bytes_used_now(r);
+    uint64_t used = r->side_used ? active_used(r) : stream_used(&r->s[S_MAIN]);
     if (used > r->peak_bytes_used) {
         r->peak_bytes_used = used;
     }
@@ -143,13 +208,38 @@ static inline void update_peak(ra_region_t* r) {
  * and it can ONLY drop when we call `ra_rewind` or `ra_reset`.
  * So we only check for a new record right before a rewind/reset (and when
  * someone asks for stats), instead of checking after every single allocation.
+ * COMMIT 3: If `side_used` is 0 (HOT and COLD were never touched), we skip
+ * reading them and only check MAIN — keeps B3 mark/rewind fast!
  */
 
-static void enter_chunk(ra_region_t* r, ra_chunk_t* c, uint64_t used_before) {
+static void enter_chunk(const ra_region_t* r, stream_t* s, ra_chunk_t* c, uint64_t used_before) {
     c->used_before = used_before;
-    r->current = c;
-    r->cur = c->data;
-    r->end = fast_end(r, c);
+    s->current = c;
+    s->cur = c->data;
+    s->end = fast_end(r, c);
+}
+/* Whenever we start writing at the top of notepad `c` (on stream `s`):
+ *   1. Write down how much paper was already used before this notepad.
+ *   2. Point stream `s` at notepad `c`.
+ *   3. Place the pen (`cur`) at the top edge of its writing space (`c->data`).
+ *   4. Draw the red stop-line (`end`) using `fast_end`.
+ */
+
+/* COMMIT 3: Put a stream into the empty state (cur=1, end=0 forces slow path). */
+static void stream_set_empty(stream_t* s) {
+    s->current = NULL;
+    s->cur = EMPTY_CUR;
+    s->end = NULL;
+}
+
+/* COMMIT 3: Move one stream's pen back to the top of its first notepad. */
+static void stream_reset(const ra_region_t* r, stream_t* s) {
+    if (s->head != NULL) {
+        enter_chunk(r, s, s->head, 0);
+    } else {
+        stream_set_empty(s);
+    }
+    s->req = 0;
 }
 
 /* Make every page of [p, p+len) resident and writable, keeping its contents. */
@@ -162,6 +252,7 @@ static void prefault_range(void* p, size_t len, size_t page) {
         v[i] = v[i];
     }
 }
+
 /* Ask Linux for at least `bytes` of fresh paper, and store the real mapped
  * size in `*out`.
  *
@@ -200,27 +291,27 @@ static void* map_memory(size_t bytes, size_t page, uint32_t flags, size_t* out) 
     *out = total;
     return mem;
 }
-/* Whenever we start writing at the top of notepad `c`:
- *   1. Write down how much paper was already used before this notepad.
- *   2. Point the clipboard at notepad `c`.
- *   3. Place the pen (`cur`) at the top edge of its writing space (`c->data`).
- *   4. Draw the red stop-line (`end`) using `fast_end`.
- */
 
-static ra_chunk_t* chunk_create(size_t min_usable, size_t page, uint32_t flags) {
+/* COMMIT 3: Upgraded `chunk_create` -> `chunk_new`.
+ * Works just like before, except it also updates `r->chunk_count` and
+ * `r->bytes_reserved` right here, and takes a `prefault` flag:
+ *   - `prefault == 0` during ra_create (ra_warmup will pre-fault everything once)
+ *   - `prefault == 1` on the slow path after warm-up (so new pads don't fault later)
+ */
+static ra_chunk_t* chunk_new(ra_region_t* r, size_t min_usable, int prefault) {
     if (min_usable > SIZE_MAX / 2) {
         return NULL;
     }
     size_t total = 0;
-    void* mem = map_memory(CHUNK_HDR + min_usable, page, flags, &total);
+    void* mem = map_memory(CHUNK_HDR + min_usable, r->page, r->flags, &total);
     if (mem == NULL) {
         return NULL;
     }
     /* Pre-fault AFTER map_memory() so MADV_HUGEPAGE takes effect first */
-    if (flags & RA_CFG_PREFAULT) {
-        prefault_range(mem, total, page);
+    if (prefault && (r->flags & RA_CFG_PREFAULT)) {
+        prefault_range(mem, total, r->page);
     }
-    if (flags & RA_CFG_MLOCK) {
+    if (r->flags & RA_CFG_MLOCK) {
         (void)mlock(mem, total);
     }
 
@@ -230,9 +321,31 @@ static ra_chunk_t* chunk_create(size_t min_usable, size_t page, uint32_t flags) 
     c->limit = (uint8_t*)mem + total;
     c->mmap_size = total;
     c->used_before = 0;
+    r->chunk_count += 1;
+    r->bytes_reserved += total;
     return c;
 }
 
+/* COMMIT 3: Give stream `s` its very first notepad inside ra_create().
+ * - For MAIN, `given` is the home notepad we already mapped.
+ * - For HOT/COLD when unbounded, `given` is NULL so we map their starter pad now.
+ * - When `first_size == 0` (bounded region), leave HOT/COLD empty.
+ */
+static int stream_init(ra_region_t* r, stream_t* s, uint64_t first_size, ra_chunk_t* given) {
+    memset(s, 0, sizeof(*s));
+    stream_set_empty(s);
+    s->next_chunk_size = clamp_u64(first_size, MIN_GROW_CHUNK, MAX_GROW_CHUNK);
+    if (first_size == 0) {
+        return 1;
+    }
+    ra_chunk_t* c = given ? given : chunk_new(r, (size_t)first_size, 0);
+    if (c == NULL) {
+        return 0;
+    }
+    s->head = c;
+    enter_chunk(r, s, c, 0);
+    return 1;
+}
 
 /* ---- Identity ---------------------------------------------------------- */
 
@@ -245,7 +358,7 @@ uint32_t ra_api_version(void) {
 }
 
 uint32_t ra_capabilities(void) {
-    return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES;
+    return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES | RA_CAP_HINTS;
 }
 
 /* ---- Lifecycle --------------------------------------------------------- */
@@ -267,6 +380,7 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
             cap = max_cap;
         }
     }
+    int bounded = (max_cap != 0);
 
     long ps = sysconf(_SC_PAGESIZE);
     size_t page = (ps >= (long)RA_MAX_ALIGN) ? (size_t)ps : RA_MAX_ALIGN;
@@ -282,57 +396,88 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
         return NULL;
     }
 
-    ra_chunk_t* head = (ra_chunk_t*)mem;
-    head->next = NULL;
-    head->data = (uint8_t*)mem + HEAD_HDR;
-    head->limit = (uint8_t*)mem + total;
-    head->mmap_size = total;
-    head->used_before = 0;
+    ra_chunk_t* home = (ra_chunk_t*)mem;
+    home->next = NULL;
+    home->data = (uint8_t*)mem + HEAD_HDR;
+    home->limit = (uint8_t*)mem + total;
+    home->mmap_size = total;
+    home->used_before = 0;
 
     ra_region_t* r = (ra_region_t*)((uint8_t*)mem + CHUNK_HDR);
     memset(r, 0, sizeof(*r));
-    r->head = head;
-    r->max_capacity = (max_cap != 0) ? max_cap : UINT64_MAX;
-    r->next_chunk_size = (cap >= MIN_GROW_CHUNK) ? cap : MIN_GROW_CHUNK;
-    if (r->next_chunk_size > MAX_GROW_CHUNK) {
-        r->next_chunk_size = MAX_GROW_CHUNK;
-    }
+    r->home = home;
+    r->max_capacity = bounded ? max_cap : UINT64_MAX;
+    r->capacity = cap;
     r->bytes_reserved = total;
     r->chunk_count = 1;
     r->page = (uint32_t)page;
     r->flags = flags;
-    enter_chunk(r, head, 0);
+
     /* Store `UINT64_MAX` when no budget was given, then place the pen at the
      * top of notepad 1 and draw its red stop-line (`end`).
+     *
+     * COMMIT 3: Set up the 3-entry routing table (`hint_map`):
+     *   - If the region has a hard budget (`bounded`), send EVERYTHING to MAIN
+     *     so our single stop-line enforces the budget exactly (and fills >= 90%).
+     *   - If unbounded, give HOT and COLD their own starter notepads right now
+     *     (capacity / 8, clamped to 64 KiB..4 MiB) so the first hinted call
+     *     after warm-up never makes a surprise mmap syscall or takes page faults!
      */
+    r->hint_map[RA_HINT_NONE] = S_MAIN;
+    r->hint_map[RA_HINT_HOT]  = bounded ? S_MAIN : S_HOT;
+    r->hint_map[RA_HINT_COLD] = bounded ? S_MAIN : S_COLD;
+
+    uint64_t side = bounded ? 0 : clamp_u64(cap / 8, SIDE_MIN, SIDE_MAX);
+    int ok = stream_init(r, &r->s[S_MAIN], cap, home) &&
+             stream_init(r, &r->s[S_HOT], side, NULL) &&
+             stream_init(r, &r->s[S_COLD], side, NULL);
+    if (!ok) {
+        ra_destroy(r);
+        return NULL;
+    }
     return r;
+}
+
+/* COMMIT 3: Helper to unmap a chain of notepads, skipping `keep` (`home`). */
+static void unmap_list(ra_chunk_t* c, const ra_chunk_t* keep) {
+    while (c != NULL) {
+        ra_chunk_t* next = c->next;
+        if (c != keep) {
+            munmap(c, c->mmap_size);
+        }
+        c = next;
+    }
 }
 
 void ra_destroy(ra_region_t* r) {
     if (r == NULL) {
         return;
     }
-    /* r lives inside head: read c->next BEFORE unmapping c, and don't touch r after */
-    ra_chunk_t* c = r->head;
-    while (c != NULL) {
-        ra_chunk_t* next = c->next;
-        munmap(c, c->mmap_size);
-        c = next;
+    /* r lives inside head: read c->next BEFORE unmapping c, and don't touch r after.
+     * COMMIT 3: Now we have 3 notepad chains (MAIN, HOT, COLD). We free every
+     * other notepad across all 3 streams first, and unmap `home` VERY LAST
+     * because `r` itself lives inside `home`!
+     */
+    ra_chunk_t* home = r->home;
+    for (int i = 0; i < NSTREAMS; i++) {
+        unmap_list(r->s[i].head, home);
     }
+    munmap(home, home->mmap_size);
 }
-
-
 
 void ra_warmup(ra_region_t* r) {
     if (r == NULL) {
         return;
     }
-    for (ra_chunk_t* c = r->head; c != NULL; c = c->next) {
-        if (r->flags & RA_CFG_PREFAULT) {
-            prefault_range(c, c->mmap_size, r->page);
-        }
-        if (r->flags & RA_CFG_MLOCK) {
-            (void)mlock(c, c->mmap_size);
+    /* COMMIT 3: Warm up every notepad in all 3 streams (MAIN, HOT, COLD). */
+    for (int i = 0; i < NSTREAMS; i++) {
+        for (ra_chunk_t* c = r->s[i].head; c != NULL; c = c->next) {
+            if (r->flags & RA_CFG_PREFAULT) {
+                prefault_range(c, c->mmap_size, r->page);
+            }
+            if (r->flags & RA_CFG_MLOCK) {
+                (void)mlock(c, c->mmap_size);
+            }
         }
     }
 }
@@ -340,33 +485,37 @@ void ra_warmup(ra_region_t* r) {
 /* ---- Allocation -------------------------------------------------------- */
 
 /* Slow path — moved into its own separate COLD function so ra_alloc() stays tiny.
- * Only called when a request didn't fit before `r->end` (or was a huge/zero edge case).
+ * Only called when a request didn't fit before `s->end` (or was a huge/zero edge case).
  * `align` is already checked and >= 1 before we get here.
+ * COMMIT 3: Now takes `stream_t* s` so the exact same slow path works for MAIN, HOT, or COLD!
  */
-static COLD void* alloc_slow(ra_region_t* r, size_t size, size_t align) {
+static COLD void* alloc_slow(ra_region_t* r, stream_t* s, size_t size, size_t align) {
+    ra_chunk_t* c = s->current;   /* may be NULL if this stream has no notepad yet */
     if (size == 0) {
         /* A 0-byte request got bumped past `end` by alignment. Hand back the
          * start of the current notepad — Linux always starts notepads on a
          * 4096-byte boundary, so it satisfies every valid alignment.
          */
         r->slow_path_count += 1;
-        return (void*)r->current;
+        return c ? (void*)c : (void*)r->home;
     }
     if (size > MAX_REQUEST) {
         /* Reject absurdly huge sizes immediately without changing any stats. */
         return NULL;
     }
 
-    ra_chunk_t* c = r->current;
     uintptr_t mask = align - 1u;
 
     /* Leaving notepad `c` abandons whatever empty space is left at the bottom
      * of it, and the rules count that leftover tail as used.
-     * Exception: if `r->cur == c->data`, we never wrote a single byte in `c`,
+     * Exception: if `s->cur == c->data`, we never wrote a single byte in `c`,
      * so skipping an untouched notepad costs 0 bytes.
      */
-    uint64_t used_after_c = c->used_before +
-        (r->cur == c->data ? 0 : (uint64_t)(c->limit - c->data));
+    uint64_t used_after_c = 0;
+    if (c != NULL) {
+        used_after_c = c->used_before +
+            (s->cur == c->data ? 0 : (uint64_t)(c->limit - c->data));
+    }
     if (used_after_c > r->max_capacity) {
         return NULL;
     }
@@ -378,7 +527,7 @@ static COLD void* alloc_slow(ra_region_t* r, size_t size, size_t align) {
      * - then move on to 2, erase 2, fill 2, this pattern.
      */
     ra_chunk_t* prev = c;
-    ra_chunk_t* next = c->next;
+    ra_chunk_t* next = c ? c->next : s->head;
     uintptr_t next_p = 0;
     while (next != NULL) {
         next_p = ((uintptr_t)next->data + mask) & ~mask;
@@ -397,8 +546,13 @@ static COLD void* alloc_slow(ra_region_t* r, size_t size, size_t align) {
         if (prev != c) {
             /* Move the fitting chunk up to sit right after c */
             prev->next = next->next;
-            next->next = c->next;
-            c->next = next;
+            if (c != NULL) {
+                next->next = c->next;
+                c->next = next;
+            } else {
+                next->next = s->head;
+                s->head = next;
+            }
         }
     } else {
         /* New chunk base is page-aligned, so padding after CHUNK_HDR is known up front */
@@ -407,24 +561,23 @@ static COLD void* alloc_slow(ra_region_t* r, size_t size, size_t align) {
         if (need > rem_budget) {
             return NULL;
         }
-        uint64_t want = (r->next_chunk_size > need) ? r->next_chunk_size : need;
-        want = min_u64(want, rem_budget);   /* don't ask Linux for more than the budget allows */
+        uint64_t want = min_u64(max_u64(s->next_chunk_size, need), rem_budget); /* don't ask Linux for more than the budget allows */
 
-        next = chunk_create((size_t)want, r->page, r->flags);
+        next = chunk_new(r, (size_t)want, 1);
         if (next == NULL) {
             return NULL;
         }
-        r->bytes_reserved += next->mmap_size;
-        r->chunk_count += 1;
-        if (r->next_chunk_size < MAX_GROW_CHUNK) {
-            r->next_chunk_size *= 2;
-            if (r->next_chunk_size > MAX_GROW_CHUNK) {
-                r->next_chunk_size = MAX_GROW_CHUNK;
-            }
+        if (s->next_chunk_size < MAX_GROW_CHUNK) {
+            s->next_chunk_size = min_u64(s->next_chunk_size * 2, MAX_GROW_CHUNK);
         }
         /* Insert it without losing the chunks that come after */
-        next->next = c->next;
-        c->next = next;
+        if (c != NULL) {
+            next->next = c->next;
+            c->next = next;
+        } else {
+            next->next = s->head;
+            s->head = next;
+        }
         next_p = (uintptr_t)next->data + pad;
     }
 
@@ -432,13 +585,14 @@ static COLD void* alloc_slow(ra_region_t* r, size_t size, size_t align) {
      * and new stop-line), move the pen past our new block, and update counters.
      */
     r->slow_path_count += 1;
-    enter_chunk(r, next, used_after_c);
-    r->cur = (uint8_t*)(next_p + size);
-    r->bytes_requested += size;
+    enter_chunk(r, s, next, used_after_c);
+    s->cur = (uint8_t*)(next_p + size);
+    s->req += size;
     return (void*)next_p;
 }
 
-void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
+/* COMMIT 3: The exact Stage 1 fast path, now working on whichever stream `s` we hand it. */
+INLINE void* stream_alloc(ra_region_t* r, stream_t* s, size_t size, size_t align) {
     /* Turn align == 0 into 1 without an `if`, then reject bad alignments in one check. */
     align |= (align == 0);
     uintptr_t mask = align - 1u;
@@ -447,22 +601,37 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
     }
 
     /* Fast path (99.99% of calls): round `cur` up, check `end`, bump, return. */
-    uintptr_t p   = ((uintptr_t)r->cur + mask) & ~mask;
-    uintptr_t end = (uintptr_t)r->end;
+    uintptr_t p   = ((uintptr_t)s->cur + mask) & ~mask;
+    uintptr_t end = (uintptr_t)s->end;
     if (LIKELY(p <= end && size <= end - p)) {
         /* Note: if size == 0 fits before `end`, moving `cur` up to `p` counts
          * the alignment padding as used — allowed by the spec and saves a branch. */
-        r->cur = (uint8_t*)(p + size);
-        r->bytes_requested += size;
+        s->cur = (uint8_t*)(p + size);
+        s->req += size;
         return (void*)p;
     }
-    return alloc_slow(r, size, align);
+    return alloc_slow(r, s, size, align);
 }
+
+void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
+    /* Plain ra_alloc always writes with the MAIN pen (at offset 0 of `r`). */
+    return stream_alloc(r, &r->s[S_MAIN], size, align);
+}
+
 void* ra_alloc_ex(ra_region_t* r, const ra_request_t* req) {
     if (req == NULL) {
         return NULL;
     }
-    return ra_alloc(r, (size_t)req->size, (size_t)req->align);
+    /* COMMIT 3: Route the request to MAIN, HOT, or COLD using `hint_map`.
+     * Any unknown hint number (>= 3) safely falls back to RA_HINT_NONE (MAIN).
+     * If HOT or COLD is used, flip `side_used = 1` so bookmarks know to save them.
+     */
+    uint32_t hint = req->hint < 3 ? req->hint : RA_HINT_NONE;
+    uint32_t si = r->hint_map[hint];
+    if (si != S_MAIN) {
+        r->side_used = 1;
+    }
+    return stream_alloc(r, &r->s[si], (size_t)req->size, (size_t)req->align);
 }
 
 void ra_free(ra_region_t* r, void* p, size_t size) {
@@ -473,18 +642,49 @@ void ra_free(ra_region_t* r, void* p, size_t size) {
 
 /* ---- Bulk release ------------------------------------------------------ */
 
+/* COMMIT 3: Helpers to save/restore one stream's 4 numbers inside a marker.
+ * `M_SIDE` (slot 15 of the 16-slot marker) records whether HOT & COLD were
+ * saved (1) or were still untouched/fresh when the bookmark was placed (0).
+ */
+#define M_SIDE 15
+
+static void save_stream(const stream_t* s, uint64_t* o) {
+    o[0] = (uint64_t)(uintptr_t)s->current;
+    o[1] = (uint64_t)(uintptr_t)s->cur;
+    o[2] = s->req;
+    o[3] = s->current ? s->current->used_before : 0;
+}
+
+static void load_stream(const ra_region_t* r, stream_t* s, const uint64_t* o) {
+    ra_chunk_t* saved_chunk = (ra_chunk_t*)(uintptr_t)o[0];
+    s->req = o[2];
+    if (saved_chunk != NULL) {
+        saved_chunk->used_before = o[3];
+        s->current = saved_chunk;
+        s->cur = (uint8_t*)(uintptr_t)o[1];
+        s->end = fast_end(r, saved_chunk);
+    } else {
+        stream_set_empty(s);
+    }
+}
+
 ra_marker_t ra_mark(ra_region_t* r) {
     ra_marker_t m;
     memset(&m, 0, sizeof(m));
-    m.opaque[0] = (uint64_t)(uintptr_t)r->current;
-    m.opaque[1] = (uint64_t)(uintptr_t)r->cur;
-    m.opaque[2] = r->bytes_requested;
-    m.opaque[3] = r->current->used_before;
+    save_stream(&r->s[S_MAIN], &m.opaque[0]);
+    if (r->side_used) {
+        save_stream(&r->s[S_HOT], &m.opaque[4]);
+        save_stream(&r->s[S_COLD], &m.opaque[8]);
+        m.opaque[M_SIDE] = 1;
+    }
     /* A bookmark saves the 4 numbers needed to jump back cleanly:
      *   [0] which notepad we were in
      *   [1] exact spot of the pen (`cur`)
      *   [2] `bytes_requested` so far
      *   [3] `used_before` on that notepad's cover so `bytes_used_now()` stays exact
+     * COMMIT 3: MAIN always goes in [0..3]. If HOT/COLD were used (`side_used`),
+     * we also save HOT in [4..7] and COLD in [8..11]. If they were never touched,
+     * we skip them completely so programs that don't use hints pay 0 extra cost!
      */
     return m;
 }
@@ -493,21 +693,32 @@ void ra_rewind(ra_region_t* r, ra_marker_t m) {
     /* Save the roller-coaster high score FIRST because usage is about to drop,
      * then jump the pen and stop-line back to the saved bookmark.
      * Later notepads stay linked so we can reuse them without bothering Linux.
+     * COMMIT 3: If HOT/COLD were saved in the marker, restore them. If they were
+     * fresh at mark time (`M_SIDE == 0`) but got used afterwards (`side_used`),
+     * just reset HOT/COLD back to fresh and clear `side_used`.
      */
     update_peak(r);
-    ra_chunk_t* saved_chunk = (ra_chunk_t*)(uintptr_t)m.opaque[0];
-    saved_chunk->used_before = m.opaque[3];
-    r->current = saved_chunk;
-    r->cur = (uint8_t*)(uintptr_t)m.opaque[1];
-    r->end = fast_end(r, saved_chunk);
-    r->bytes_requested = m.opaque[2];
+    load_stream(r, &r->s[S_MAIN], &m.opaque[0]);
+    if (m.opaque[M_SIDE]) {
+        load_stream(r, &r->s[S_HOT], &m.opaque[4]);
+        load_stream(r, &r->s[S_COLD], &m.opaque[8]);
+    } else if (r->side_used) {
+        stream_reset(r, &r->s[S_HOT]);
+        stream_reset(r, &r->s[S_COLD]);
+        r->side_used = 0;
+    }
 }
 
 void ra_reset(ra_region_t* r) {
-    /* Save the high score FIRST, then jump the pen back to the top of notepad 1. */
+    /* Save the high score FIRST, then jump the pen back to the top of notepad 1.
+     * COMMIT 3: Reset all 3 pens (MAIN, HOT, COLD) back to the start of their
+     * first notepads, and mark HOT/COLD as fresh (`side_used = 0`).
+     */
     update_peak(r);
-    enter_chunk(r, r->head, 0);
-    r->bytes_requested = 0;
+    for (int i = 0; i < NSTREAMS; i++) {
+        stream_reset(r, &r->s[i]);
+    }
+    r->side_used = 0;
 }
 
 void ra_epoch_advance(ra_region_t* r) {
@@ -520,12 +731,13 @@ void ra_get_stats(const ra_region_t* r, ra_stats_t* out) {
     /* Compute `bytes_used` right now from the pen position.
      * The true peak is either a high score we saved before an earlier rewind/reset,
      * OR `used` right now if we're currently at a new all-time high.
+     * COMMIT 3: Totals now sum across all 3 pens (MAIN + HOT + COLD).
      */
-    uint64_t used = bytes_used_now(r);
-    out->bytes_requested = r->bytes_requested;
+    uint64_t used = active_used(r);
+    out->bytes_requested = active_req(r);
     out->bytes_used      = used;
     out->bytes_reserved  = r->bytes_reserved;
-    out->peak_bytes_used = (used > r->peak_bytes_used) ? used : r->peak_bytes_used;
+    out->peak_bytes_used = max_u64(used, r->peak_bytes_used);
     out->slow_path_count = r->slow_path_count;
     out->chunk_count     = r->chunk_count;
     out->reserved[0]     = 0;
