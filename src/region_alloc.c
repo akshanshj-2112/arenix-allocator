@@ -13,6 +13,7 @@
 #define MIN_GROW_CHUNK      (64ULL * 1024ULL)           /* 64 KiB */
 #define MAX_GROW_CHUNK      (16ULL * 1024ULL * 1024ULL) /* 16 MiB */
 #define MAX_REQUEST         ((uint64_t)1 << 46)         /* 64 TiB: anything bigger is impossible */
+#define HUGE_PAGE           (2ULL << 20)   /* 2 MiB giant sheet size */
 /* Compiler hints:
  * - LIKELY / UNLIKELY tell the compiler which branch happens 99.99% of the time
  *   so it keeps the hot path straight and fast.
@@ -30,6 +31,9 @@
 #endif
 #ifndef MADV_POPULATE_WRITE
 #  define MADV_POPULATE_WRITE 23
+#endif
+#ifndef MADV_HUGEPAGE
+#  define MADV_HUGEPAGE 14
 #endif
 
 typedef struct ra_chunk {
@@ -147,6 +151,55 @@ static void enter_chunk(ra_region_t* r, ra_chunk_t* c, uint64_t used_before) {
     r->cur = c->data;
     r->end = fast_end(r, c);
 }
+
+/* Make every page of [p, p+len) resident and writable, keeping its contents. */
+static void prefault_range(void* p, size_t len, size_t page) {
+    if (madvise(p, len, MADV_POPULATE_WRITE) == 0) {
+        return;
+    }
+    volatile uint8_t* v = (volatile uint8_t*)p;
+    for (size_t i = 0; i < len; i += page) {
+        v[i] = v[i];
+    }
+}
+/* Ask Linux for at least `bytes` of fresh paper, and store the real mapped
+ * size in `*out`.
+ *
+ * When the user ticked RA_CFG_HUGEPAGES and the notepad is at least 1 MiB:
+ *   1. Round the size up to a multiple of 2 MiB.
+ *   2. Ask Linux for 2 MiB EXTRA, because mmap only guarantees a 4 KiB
+ *      starting line, not a 2 MiB one.
+ *   3. Find the first clean 2 MiB boundary inside, return the leftover front
+ *      and back strips with munmap, and tell Linux (MADV_HUGEPAGE) to back
+ *      this aligned middle with 2 MiB huge pages if the kernel allows it.
+ * Small notepads (< 1 MiB) skip this so we don't waste most of a 2 MiB sheet.
+ */
+static void* map_memory(size_t bytes, size_t page, uint32_t flags, size_t* out) {
+    size_t total = round_up_page(bytes, page);
+    if ((flags & RA_CFG_HUGEPAGES) && total >= HUGE_PAGE / 2) {
+        total = round_up_page(total, HUGE_PAGE);
+        uint8_t* raw = mmap(NULL, total + HUGE_PAGE, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+            uint8_t* aligned = (uint8_t*)round_up_page((uintptr_t)raw, HUGE_PAGE);
+            size_t front = (size_t)(aligned - raw);
+            size_t back  = HUGE_PAGE - front;
+            if (front) munmap(raw, front);
+            if (back)  munmap(aligned + total, back);
+            (void)madvise(aligned, total, MADV_HUGEPAGE);   /* best effort */
+            *out = total;
+            return aligned;
+        }
+        total = round_up_page(bytes, page);   /* fall back to normal pages */
+    }
+    void* mem = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+        return NULL;
+    }
+    *out = total;
+    return mem;
+}
 /* Whenever we start writing at the top of notepad `c`:
  *   1. Write down how much paper was already used before this notepad.
  *   2. Point the clipboard at notepad `c`.
@@ -155,18 +208,17 @@ static void enter_chunk(ra_region_t* r, ra_chunk_t* c, uint64_t used_before) {
  */
 
 static ra_chunk_t* chunk_create(size_t min_usable, size_t page, uint32_t flags) {
-    if (min_usable > SIZE_MAX - CHUNK_HDR - page) {
+    if (min_usable > SIZE_MAX / 2) {
         return NULL;
     }
-    size_t total = round_up_page(CHUNK_HDR + min_usable, page);
-    int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+    size_t total = 0;
+    void* mem = map_memory(CHUNK_HDR + min_usable, page, flags, &total);
+    if (mem == NULL) {
+        return NULL;
+    }
+    /* Pre-fault AFTER map_memory() so MADV_HUGEPAGE takes effect first */
     if (flags & RA_CFG_PREFAULT) {
-        mflags |= MAP_POPULATE;
-    }
-
-    void* mem = mmap(NULL, total, PROT_READ | PROT_WRITE, mflags, -1, 0);
-    if (mem == MAP_FAILED) {
-        return NULL;
+        prefault_range(mem, total, page);
     }
     if (flags & RA_CFG_MLOCK) {
         (void)mlock(mem, total);
@@ -178,11 +230,9 @@ static ra_chunk_t* chunk_create(size_t min_usable, size_t page, uint32_t flags) 
     c->limit = (uint8_t*)mem + total;
     c->mmap_size = total;
     c->used_before = 0;
-    /* Mark the bottom edge (`limit`) of this fresh notepad; `used_before` gets
-     * filled in with the real running total when `enter_chunk` opens it.
-     */
     return c;
 }
+
 
 /* ---- Identity ---------------------------------------------------------- */
 
@@ -195,7 +245,7 @@ uint32_t ra_api_version(void) {
 }
 
 uint32_t ra_capabilities(void) {
-    return RA_CAP_PREFAULT;
+    return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES;
 }
 
 /* ---- Lifecycle --------------------------------------------------------- */
@@ -226,10 +276,9 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     }
 
     /* One mmap holds: [chunk header][region struct][usable data ...] */
-    size_t total = round_up_page(HEAD_HDR + (size_t)cap, page);
-    void* mem = mmap(NULL, total, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
+    size_t total = 0;
+    void* mem = map_memory(HEAD_HDR + (size_t)cap, page, flags, &total);
+    if (mem == NULL) {
         return NULL;
     }
 
@@ -272,16 +321,7 @@ void ra_destroy(ra_region_t* r) {
     }
 }
 
-/* Make every page of [p, p+len) resident and writable, keeping its contents. */
-static void prefault_range(void* p, size_t len, size_t page) {
-    if (madvise(p, len, MADV_POPULATE_WRITE) == 0) {
-        return;
-    }
-    volatile uint8_t* v = (volatile uint8_t*)p;
-    for (size_t i = 0; i < len; i += page) {
-        v[i] = v[i];
-    }
-}
+
 
 void ra_warmup(ra_region_t* r) {
     if (r == NULL) {
