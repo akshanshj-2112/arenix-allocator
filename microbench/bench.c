@@ -10,6 +10,8 @@
  * B2  mixed sizes and alignments
  * B3  mark -> burst of allocations -> rewind
  * B4  build a linked list among other allocations, then walk it (locality)
+ * B4g 256 hash buckets filled in random order, then walk each bucket (groups)
+ * B5  order-book style: small HOT price nodes + big COLD order details (hints)
  *
  * Portable: only uses clock_gettime, so it builds on x86-64 and ARM64 alike.
  * One clock read costs ~20 ns, far more than one allocation, so latency is
@@ -39,6 +41,13 @@ static inline void* A(size_t size, size_t align) {
         return aligned_alloc(align, (size + align - 1) & ~(align - 1));
     }
     return ra_alloc(R, size, align);
+}
+
+/* Allocation with a hint and group (ignored by malloc). */
+static inline void* AX(size_t size, uint32_t hint, uint32_t group) {
+    if (use_malloc) return malloc(size);
+    ra_request_t q = {size, 8, hint, group};
+    return ra_alloc_ex(R, &q);
 }
 
 static inline double now_ns(void) {
@@ -142,6 +151,61 @@ int main(int argc, char** argv) {
         }
         printf("%-20s %6.2f ns/node (checksum %llu)\n", "B4 list walk", best / M, (unsigned long long)sum);
         free(other);
+    }
+
+    /* B4g: a hash map with 256 buckets (chaining). Entries arrive in random
+       bucket order, so without groups a bucket's chain is scattered. With
+       group = bucket + 1, each bucket's nodes share cache lines. */
+    {
+        enum { NB = 256, NE = 1 << 19 };
+        typedef struct ent { struct ent* next; uint64_t key; uint64_t val; } ent_t;
+        static ent_t* bucket[NB];
+        if (!use_malloc) ra_reset(R);
+        memset(bucket, 0, sizeof bucket);
+        uint64_t x = 99;
+        for (int i = 0; i < NE; i++) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            uint32_t b = (uint32_t)(x % NB);
+            ent_t* e = AX(sizeof(ent_t), RA_HINT_NONE, b + 1);
+            e->key = x; e->val = (uint64_t)i; e->next = bucket[b]; bucket[b] = e;
+            (void)AX(40 + (size_t)(x >> 59) * 8, RA_HINT_NONE, 0);   /* unrelated objects */
+        }
+        double best = 1e30; uint64_t sum = 0;
+        for (int rep = 0; rep < 5; rep++) {
+            double t0 = now_ns();
+            for (int b = 0; b < NB; b++) for (ent_t* e = bucket[b]; e; e = e->next) sum += e->val;
+            double t = now_ns() - t0;
+            if (t < best) best = t;
+        }
+        printf("%-20s %6.2f ns/entry (checksum %llu)\n", "B4g bucket walk", best / NE, (unsigned long long)sum);
+    }
+
+    /* B5: order book. Each order = a 32-byte HOT node (price, qty, next) that
+       matching touches constantly, plus a 224-byte COLD record (client, times,
+       text) that is rarely read. Matching = walking the hot list. */
+    {
+        enum { NO = 1 << 18 };
+        typedef struct hot { struct hot* next; uint64_t price; uint64_t qty; void* cold; } hot_t;
+        if (!use_malloc) ra_reset(R);
+        hot_t* head = NULL; hot_t** tail = &head;
+        for (int i = 0; i < NO; i++) {
+            hot_t* h = AX(sizeof(hot_t), RA_HINT_HOT, 0);
+            char* c = AX(224, RA_HINT_COLD, 0);
+            memset(c, i & 0xFF, 224);
+            h->price = 1000 + (uint64_t)(i % 97); h->qty = (uint64_t)(i % 13) + 1; h->cold = c; h->next = NULL;
+            *tail = h; tail = &h->next;
+        }
+        double best = 1e30; uint64_t sum = 0;
+        for (int rep = 0; rep < 5; rep++) {
+            double t0 = now_ns();
+            for (hot_t* h = head; h; h = h->next) {
+                sum += h->price * h->qty;
+                if ((h->qty & 7) == 0) sum += ((const char*)h->cold)[0];   /* rare cold read */
+            }
+            double t = now_ns() - t0;
+            if (t < best) best = t;
+        }
+        printf("%-20s %6.2f ns/order (checksum %llu)\n", "B5 order book walk", best / NO, (unsigned long long)sum);
     }
 
     if (!use_malloc) {
