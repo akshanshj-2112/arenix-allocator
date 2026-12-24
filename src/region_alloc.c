@@ -13,7 +13,21 @@
 #define MIN_GROW_CHUNK      (64ULL * 1024ULL)           /* 64 KiB */
 #define MAX_GROW_CHUNK      (16ULL * 1024ULL * 1024ULL) /* 16 MiB */
 #define MAX_REQUEST         ((uint64_t)1 << 46)         /* 64 TiB: anything bigger is impossible */
-
+/* Compiler hints:
+ * - LIKELY / UNLIKELY tell the compiler which branch happens 99.99% of the time
+ *   so it keeps the hot path straight and fast.
+ * - COLD (noinline, cold) keeps the rare slow path out of ra_alloc() so the
+ *   front-desk fast path stays tiny with no extra setup/cleanup overhead.
+ */
+#if defined(__GNUC__)
+#  define LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define COLD        __attribute__((noinline, cold))
+#else
+#  define LIKELY(x)   (x)
+#  define UNLIKELY(x) (x)
+#  define COLD
+#endif
 #ifndef MADV_POPULATE_WRITE
 #  define MADV_POPULATE_WRITE 23
 #endif
@@ -285,33 +299,11 @@ void ra_warmup(ra_region_t* r) {
 
 /* ---- Allocation -------------------------------------------------------- */
 
-void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
-    if (align == 0) {
-        align = 1;
-    }
-    uintptr_t mask = align - 1u;
-    if ((align & mask) != 0 || align > RA_MAX_ALIGN) {
-        return NULL;
-    }
-
-    /* Fast path (runs 99.99% of the time — just 5 lines of work):
-     *   1. Round the pen (`r->cur`) up to the requested alignment line.
-     *   2. Ask ONE question: "is `p` before the stop-line `end`, and does `size`
-     *      fit in the space left (`end - p`)?"
-     *      Because `end` already includes the budget limit, this single check
-     *      guards the notepad edge, the budget, AND huge-size wrap-around.
-     *   3. Move the pen forward, add `size` to `bytes_requested`, and return `p`.
-     *      No flipping to the notepad cover, no `bytes_used`, no `peak` check!
-     */
-    uintptr_t p   = ((uintptr_t)r->cur + mask) & ~mask;
-    uintptr_t end = (uintptr_t)r->end;
-    if (p <= end && size <= end - p) {
-        r->cur = (uint8_t*)(p + size);
-        r->bytes_requested += size;
-        return (void*)p;
-    }
-
-    /* Slow path: didn't fit before the stop-line (or got a huge/zero-size edge case) */
+/* Slow path — moved into its own separate COLD function so ra_alloc() stays tiny.
+ * Only called when a request didn't fit before `r->end` (or was a huge/zero edge case).
+ * `align` is already checked and >= 1 before we get here.
+ */
+static COLD void* alloc_slow(ra_region_t* r, size_t size, size_t align) {
     if (size == 0) {
         /* A 0-byte request got bumped past `end` by alignment. Hand back the
          * start of the current notepad — Linux always starts notepads on a
@@ -320,12 +312,14 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
         r->slow_path_count += 1;
         return (void*)r->current;
     }
-    if (size > MAX_REQUEST || size > SIZE_MAX - CHUNK_HDR - r->page) {
+    if (size > MAX_REQUEST) {
         /* Reject absurdly huge sizes immediately without changing any stats. */
         return NULL;
     }
 
     ra_chunk_t* c = r->current;
+    uintptr_t mask = align - 1u;
+
     /* Leaving notepad `c` abandons whatever empty space is left at the bottom
      * of it, and the rules count that leftover tail as used.
      * Exception: if `r->cur == c->data`, we never wrote a single byte in `c`,
@@ -404,6 +398,26 @@ void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
     return (void*)next_p;
 }
 
+void* ra_alloc(ra_region_t* r, size_t size, size_t align) {
+    /* Turn align == 0 into 1 without an `if`, then reject bad alignments in one check. */
+    align |= (align == 0);
+    uintptr_t mask = align - 1u;
+    if (UNLIKELY((align & mask) | (align > RA_MAX_ALIGN))) {
+        return NULL;
+    }
+
+    /* Fast path (99.99% of calls): round `cur` up, check `end`, bump, return. */
+    uintptr_t p   = ((uintptr_t)r->cur + mask) & ~mask;
+    uintptr_t end = (uintptr_t)r->end;
+    if (LIKELY(p <= end && size <= end - p)) {
+        /* Note: if size == 0 fits before `end`, moving `cur` up to `p` counts
+         * the alignment padding as used — allowed by the spec and saves a branch. */
+        r->cur = (uint8_t*)(p + size);
+        r->bytes_requested += size;
+        return (void*)p;
+    }
+    return alloc_slow(r, size, align);
+}
 void* ra_alloc_ex(ra_region_t* r, const ra_request_t* req) {
     if (req == NULL) {
         return NULL;
