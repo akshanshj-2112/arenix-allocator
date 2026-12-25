@@ -15,7 +15,9 @@
 #define SIDE_MIN            (64ULL * 1024ULL)           /* COMMIT 3: HOT/COLD first notepad >= 64 KiB */
 #define SIDE_MAX            (4ULL * 1024ULL * 1024ULL)  /* COMMIT 3: HOT/COLD first notepad <= 4 MiB  */
 #define MAX_REQUEST         ((uint64_t)1 << 46)         /* 64 TiB: anything bigger is impossible */
+#define MAX_EPOCHS          1024u                       /* COMMIT 5: refuse absurdly huge epoch rings */
 #define HUGE_PAGE           (2ULL << 20)                /* 2 MiB giant sheet size */
+
 /* COMMIT 4 (Groups): small objects (<= 256 B, align <= 64) with the same group
  * number share a 1 KiB strip ("run") of paper so they sit side by side in cache.
  */
@@ -23,6 +25,7 @@
 #define GROUP_MAX_OBJ       (GROUP_RUN / 4) /* objects > 256 B skip runs    */
 #define GROUP_MAX_ALIGN     CACHE_LINE      /* runs are 64-byte aligned     */
 #define GROUP_SLOTS         512u            /* max open strips tracked      */
+
 /* COMMIT 3: Three independent pens (streams) inside one region:
  *   S_MAIN (0) = normal allocations (ra_alloc, RA_HINT_NONE, unknown hints)
  *   S_HOT  (1) = data read constantly (RA_HINT_HOT)
@@ -101,6 +104,14 @@ typedef struct {
     uint64_t    next_chunk_size;
     uint64_t    pad_[2];        /* pad stream to exactly 64 bytes */
 } stream_t;
+
+/* COMMIT 5: One slot on the epoch carousel = one complete set of 3 pens
+ * (MAIN, HOT, COLD) with their own stacks of notepads.
+ */
+typedef struct {
+    stream_t s[NSTREAMS];
+} slot_t;
+
 /* COMMIT 4: One slot in our 512-slot group index table. Tracks one open
  * 1 KiB strip of paper belonging to `(group, stream)` at revision `gen`.
  */
@@ -111,6 +122,7 @@ typedef struct {
     uint8_t* cur;                 /* pen inside this 1 KiB strip     */
     uint8_t* end;                 /* end of this 1 KiB strip         */
 } grun_t;
+
 struct ra_region {
     /* Front cover of our master clipboard (used on every single ra_alloc):
      * Before, the clipboard didn't know where our pen was — it only knew
@@ -135,7 +147,7 @@ struct ra_region {
      */
     ra_chunk_t* home;           /* COMMIT 3: notepad #1, which also holds this clipboard */
     uint64_t    max_capacity;
-    uint64_t    gen;              /* COMMIT 4: bumped on rewind/reset to void old runs in O(1) */
+    uint64_t    gen;            /* COMMIT 4: bumped on rewind/reset to void old runs in O(1) */
     /* Before, `max_capacity == 0` meant "no budget limit", which forced us to
      * write `if (r->max_capacity != 0)` on every allocation.
      * Now, if there is no limit, we store `UINT64_MAX` (~18 quintillion bytes).
@@ -146,16 +158,20 @@ struct ra_region {
     uint64_t    slow_path_count;
     uint64_t    chunk_count;
     uint64_t    bytes_reserved;
+    uint64_t    inactive_used;  /* COMMIT 5: bytes_used summed across all parked slots   */
+    uint64_t    inactive_req;   /* COMMIT 5: bytes_requested summed across parked slots  */
+    slot_t*     slots;          /* COMMIT 5: saved array of all N slots (NULL if N == 1) */
+    uint32_t    nslots;         /* COMMIT 5: 1 = epochs off, N >= 2 = ring of N slots    */
+    uint32_t    cur_slot;       /* COMMIT 5: which slot (0..nslots-1) is active in r->s  */
     uint32_t    page;
     uint32_t    flags;
     uint8_t     hint_map[3];    /* COMMIT 3: 3-slot table mapping NONE/HOT/COLD -> stream index */
     uint8_t     side_used;      /* COMMIT 3: 1 if HOT or COLD was touched since last reset */
-    uint8_t     groups_on;        /* COMMIT 4: 1 when unbounded, 0 when max_capacity is set    */
+    uint8_t     groups_on;      /* COMMIT 4: 1 when unbounded, 0 when max_capacity is set    */
     grun_t      runs[GROUP_SLOTS];/* COMMIT 4: 512-slot lookup table of open 1 KiB group runs  */
 };
 
 #define CHUNK_HDR ((size_t)sizeof(ra_chunk_t))
-#define HEAD_HDR  (((sizeof(ra_chunk_t) + sizeof(struct ra_region)) + CACHE_LINE - 1u) & ~(size_t)(CACHE_LINE - 1u))
 
 _Static_assert(sizeof(ra_chunk_t) == CACHE_LINE, "chunk header should be one cache line");
 _Static_assert(sizeof(stream_t) == CACHE_LINE, "stream should be one cache line");
@@ -216,18 +232,19 @@ static inline uint8_t* fast_end(const ra_region_t* r, const ra_chunk_t* c) {
  */
 
 static inline void update_peak(ra_region_t* r) {
-    uint64_t used = r->side_used ? active_used(r) : stream_used(&r->s[S_MAIN]);
+    uint64_t used = r->inactive_used + (r->side_used ? active_used(r) : stream_used(&r->s[S_MAIN]));
     if (used > r->peak_bytes_used) {
         r->peak_bytes_used = used;
     }
 }
 /* Saves our all-time high score right before usage drops.
  * Think of usage like a roller coaster: while allocating it only climbs up,
- * and it can ONLY drop when we call `ra_rewind` or `ra_reset`.
- * So we only check for a new record right before a rewind/reset (and when
+ * and it can ONLY drop when we call `ra_rewind`, `ra_reset`, or `ra_epoch_advance`.
+ * So we only check for a new record right before a drop (and when
  * someone asks for stats), instead of checking after every single allocation.
  * COMMIT 3: If `side_used` is 0 (HOT and COLD were never touched), we skip
  * reading them and only check MAIN — keeps B3 mark/rewind fast!
+ * COMMIT 5: Add `r->inactive_used` so parked epoch slots count toward the peak too.
  */
 
 static void enter_chunk(const ra_region_t* r, stream_t* s, ra_chunk_t* c, uint64_t used_before) {
@@ -365,6 +382,21 @@ static int stream_init(ra_region_t* r, stream_t* s, uint64_t first_size, ra_chun
     return 1;
 }
 
+/* COMMIT 5: Visit every stream across every slot (both the active slot in `r->s`
+ * and all parked slots in `r->slots`). When epochs are off (`nslots == 1`),
+ * this simply visits the 3 streams in `r->s`.
+ */
+#define FOR_EACH_STREAM(r, s, BODY)                                         \
+    do {                                                                    \
+        for (uint32_t k_ = 0; k_ < (r)->nslots; k_++) {                     \
+            for (int i_ = 0; i_ < NSTREAMS; i_++) {                         \
+                stream_t* s = (k_ == (r)->cur_slot || !(r)->slots)          \
+                              ? &(r)->s[i_] : &(r)->slots[k_].s[i_];        \
+                BODY                                                        \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+
 /* ---- Identity ---------------------------------------------------------- */
 
 const char* ra_name(void) {
@@ -376,7 +408,7 @@ uint32_t ra_api_version(void) {
 }
 
 uint32_t ra_capabilities(void) {
-    return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES | RA_CAP_HINTS | RA_CAP_GROUPS;
+    return RA_CAP_PREFAULT | RA_CAP_HUGEPAGES | RA_CAP_HINTS | RA_CAP_GROUPS | RA_CAP_EPOCHS;
 }
 
 /* ---- Lifecycle --------------------------------------------------------- */
@@ -385,6 +417,7 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     uint64_t cap = DEFAULT_CAPACITY;
     uint64_t max_cap = 0;
     uint32_t flags = 0;
+    uint32_t epochs = 0;
 
     if (cfg != NULL) {
         if (cfg->max_capacity != 0 && cfg->max_capacity < cfg->capacity) {
@@ -392,31 +425,39 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
         }
         max_cap = cfg->max_capacity;
         flags = cfg->flags;
+        epochs = cfg->epochs;
         if (cfg->capacity != 0) {
             cap = cfg->capacity;
         } else if (max_cap != 0 && cap > max_cap) {
             cap = max_cap;
         }
     }
+    if (epochs > MAX_EPOCHS) {
+        return NULL;
+    }
+    /* COMMIT 5: epochs < 2 means epochs are off (1 slot); epochs >= 2 builds a ring of N slots. */
+    uint32_t nslots = (epochs >= 2) ? epochs : 1;
     int bounded = (max_cap != 0);
 
     long ps = sysconf(_SC_PAGESIZE);
     size_t page = (ps >= (long)RA_MAX_ALIGN) ? (size_t)ps : RA_MAX_ALIGN;
 
-    if (cap > MAX_REQUEST || cap > (uint64_t)SIZE_MAX - HEAD_HDR - page) {
+    /* One mmap holds: [chunk header][region struct][slot array if N>=2][usable data ...] */
+    size_t slots_bytes = (nslots >= 2) ? (size_t)nslots * sizeof(slot_t) : 0;
+    size_t hdr = round_up_page(CHUNK_HDR + sizeof(struct ra_region) + slots_bytes, CACHE_LINE);
+    if (cap > MAX_REQUEST || cap > (uint64_t)SIZE_MAX - hdr - page) {
         return NULL;
     }
 
-    /* One mmap holds: [chunk header][region struct][usable data ...] */
     size_t total = 0;
-    void* mem = map_memory(HEAD_HDR + (size_t)cap, page, flags, &total);
+    void* mem = map_memory(hdr + (size_t)cap, page, flags, &total);
     if (mem == NULL) {
         return NULL;
     }
 
     ra_chunk_t* home = (ra_chunk_t*)mem;
     home->next = NULL;
-    home->data = (uint8_t*)mem + HEAD_HDR;
+    home->data = (uint8_t*)mem + hdr;
     home->limit = (uint8_t*)mem + total;
     home->mmap_size = total;
     home->used_before = 0;
@@ -430,6 +471,8 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     r->chunk_count = 1;
     r->page = (uint32_t)page;
     r->flags = flags;
+    r->nslots = nslots;
+    r->slots = (nslots >= 2) ? (slot_t*)((uint8_t*)mem + CHUNK_HDR + sizeof(struct ra_region)) : NULL;
 
     /* Store `UINT64_MAX` when no budget was given, then place the pen at the
      * top of notepad 1 and draw its red stop-line (`end`).
@@ -447,13 +490,20 @@ ra_region_t* ra_create(const ra_config_t* cfg) {
     r->gen = 1;                  /* COMMIT 4: start at revision 1 (0 in memset table = invalid) */
     r->groups_on = !bounded;     /* COMMIT 4: turn groups off when max_capacity is set          */
 
+    /* COMMIT 5: Build every slot up front so ra_epoch_advance() never calls mmap.
+     * Slot 0 lives directly in `r->s` (using `home` as its MAIN notepad);
+     * Slots 1..N-1 live parked in `r->slots[k].s`.
+     */
     uint64_t side = bounded ? 0 : clamp_u64(cap / 8, SIDE_MIN, SIDE_MAX);
-    int ok = stream_init(r, &r->s[S_MAIN], cap, home) &&
-             stream_init(r, &r->s[S_HOT], side, NULL) &&
-             stream_init(r, &r->s[S_COLD], side, NULL);
-    if (!ok) {
-        ra_destroy(r);
-        return NULL;
+    for (uint32_t k = 0; k < nslots; k++) {
+        stream_t* st = (k == 0) ? r->s : r->slots[k].s;
+        int ok = stream_init(r, &st[S_MAIN], cap, (k == 0) ? home : NULL) &&
+                 stream_init(r, &st[S_HOT], side, NULL) &&
+                 stream_init(r, &st[S_COLD], side, NULL);
+        if (!ok) {
+            ra_destroy(r);
+            return NULL;
+        }
     }
     return r;
 }
@@ -477,11 +527,11 @@ void ra_destroy(ra_region_t* r) {
      * COMMIT 3: Now we have 3 notepad chains (MAIN, HOT, COLD). We free every
      * other notepad across all 3 streams first, and unmap `home` VERY LAST
      * because `r` itself lives inside `home`!
+     * COMMIT 5: Walk all N slots (both active and parked) before unmapping `home`,
+     * since the slot array also lives inside `home`.
      */
     ra_chunk_t* home = r->home;
-    for (int i = 0; i < NSTREAMS; i++) {
-        unmap_list(r->s[i].head, home);
-    }
+    FOR_EACH_STREAM(r, s, { unmap_list(s->head, home); });
     munmap(home, home->mmap_size);
 }
 
@@ -489,9 +539,11 @@ void ra_warmup(ra_region_t* r) {
     if (r == NULL) {
         return;
     }
-    /* COMMIT 3: Warm up every notepad in all 3 streams (MAIN, HOT, COLD). */
-    for (int i = 0; i < NSTREAMS; i++) {
-        for (ra_chunk_t* c = r->s[i].head; c != NULL; c = c->next) {
+    /* COMMIT 3: Warm up every notepad in all 3 streams (MAIN, HOT, COLD).
+     * COMMIT 5: Extended to every notepad in every stream across all epoch slots.
+     */
+    FOR_EACH_STREAM(r, s, {
+        for (ra_chunk_t* c = s->head; c != NULL; c = c->next) {
             if (r->flags & RA_CFG_PREFAULT) {
                 prefault_range(c, c->mmap_size, r->page);
             }
@@ -499,7 +551,7 @@ void ra_warmup(ra_region_t* r) {
                 (void)mlock(c, c->mmap_size);
             }
         }
-    }
+    });
 }
 
 /* ---- Allocation -------------------------------------------------------- */
@@ -780,26 +832,50 @@ void ra_rewind(ra_region_t* r, ra_marker_t m) {
         stream_reset(r, &r->s[S_HOT]);
         stream_reset(r, &r->s[S_COLD]);
         r->side_used = 0;
-       
     }
-     r->gen += 1;   /* COMMIT 4: void all open group runs in O(1) — they may lie in freed paper */
+    r->gen += 1;   /* COMMIT 4: void all open group runs in O(1) — they may lie in freed paper */
 }
 
 void ra_reset(ra_region_t* r) {
     /* Save the high score FIRST, then jump the pen back to the top of notepad 1.
      * COMMIT 3: Reset all 3 pens (MAIN, HOT, COLD) back to the start of their
      * first notepads, and mark HOT/COLD as fresh (`side_used = 0`).
+     * COMMIT 5: Reset every stream across all epoch slots and clear parked totals.
      */
     update_peak(r);
-    for (int i = 0; i < NSTREAMS; i++) {
-        stream_reset(r, &r->s[i]);
-    }
+    FOR_EACH_STREAM(r, s, { stream_reset(r, s); });
+    r->inactive_used = 0;
+    r->inactive_req = 0;
     r->side_used = 0;
     r->gen += 1;   /* COMMIT 4: void all open group runs in O(1) — they may lie in freed paper */
 }
 
 void ra_epoch_advance(ra_region_t* r) {
-    (void)r;
+    /* COMMIT 5: Spin the epoch carousel forward by one slot in O(1) (0 syscalls):
+     *   1. If epochs aren't enabled (`nslots < 2`), do nothing.
+     *   2. Record peak usage before the oldest epoch's memory is recycled.
+     *   3. Park the current slot into `r->slots[cur_slot]` and add it to inactive totals.
+     *   4. Move `cur_slot` to the next (oldest) slot and copy it into `r->s`.
+     *   5. Subtract that oldest slot's old usage from inactive totals and reset its 3 pens.
+     *   6. Clear `side_used` and bump `gen` so old group strips can't be reused.
+     */
+    if (r->nslots < 2) {
+        return;
+    }
+    update_peak(r);
+    r->inactive_used += active_used(r);
+    r->inactive_req  += active_req(r);
+    memcpy(r->slots[r->cur_slot].s, r->s, sizeof(r->s));
+
+    r->cur_slot = (r->cur_slot + 1u) % r->nslots;
+    memcpy(r->s, r->slots[r->cur_slot].s, sizeof(r->s));
+    r->inactive_used -= active_used(r);
+    r->inactive_req  -= active_req(r);
+    for (int i = 0; i < NSTREAMS; i++) {
+        stream_reset(r, &r->s[i]);
+    }
+    r->side_used = 0;
+    r->gen += 1;
 }
 
 /* ---- Introspection ----------------------------------------------------- */
@@ -809,9 +885,10 @@ void ra_get_stats(const ra_region_t* r, ra_stats_t* out) {
      * The true peak is either a high score we saved before an earlier rewind/reset,
      * OR `used` right now if we're currently at a new all-time high.
      * COMMIT 3: Totals now sum across all 3 pens (MAIN + HOT + COLD).
+     * COMMIT 5: Also add parked epoch slots (`inactive_used` / `inactive_req`).
      */
-    uint64_t used = active_used(r);
-    out->bytes_requested = active_req(r);
+    uint64_t used = r->inactive_used + active_used(r);
+    out->bytes_requested = r->inactive_req + active_req(r);
     out->bytes_used      = used;
     out->bytes_reserved  = r->bytes_reserved;
     out->peak_bytes_used = max_u64(used, r->peak_bytes_used);
